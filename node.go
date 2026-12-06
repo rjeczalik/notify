@@ -61,6 +61,7 @@ func (nd node) Add(name string) node {
 }
 
 func (nd node) AddDir(fn walkFunc) error {
+	top := nd.Name
 	stack := []node{nd}
 Traverse:
 	for n := len(stack); n != 0; n = len(stack) {
@@ -76,10 +77,13 @@ Traverse:
 				Err:  err,
 			}
 		}
-		// TODO(rjeczalik): tolerate open failures - add failed names to
-		// AddDirError and notify users which names are not added to the tree.
 		fi, err := os.ReadDir(nd.Name)
 		if err != nil {
+			// An unreadable subdirectory (e.g. lost+found) must not abort the whole walk.
+			if nd.Name != top {
+				dbgprintf("skipping %s: %v", nd.Name, err)
+				continue
+			}
 			return err
 		}
 		for _, fi := range fi {
