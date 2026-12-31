@@ -9,7 +9,10 @@ package notify
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -116,12 +119,17 @@ func (g *grip) readDirChanges() error {
 		return nil // Handle was closed.
 	}
 
+	filter := encode(g.filter)
+	if g.parent.file != "" && g.filter&uint32(Write|dirmarker) == uint32(Write) {
+		// An in-place write need not change the file size.
+		filter |= uint32(FileNotifyChangeLastWrite)
+	}
 	return syscall.ReadDirectoryChanges(
 		handle,
 		&g.buffer[0],
 		uint32(unsafe.Sizeof(g.buffer)),
 		g.recursive,
-		encode(g.filter),
+		filter,
 		nil,
 		(*syscall.Overlapped)(unsafe.Pointer(g.ovlapped)),
 		0,
@@ -157,6 +165,7 @@ func encode(filter uint32) uint32 {
 // second grip handles actions which include creating or deleting a directory. If
 // these processes are not monitored, only the first grip is created.
 type watched struct {
+	file      string // non-empty when watching a single file in pathw
 	filter    uint32
 	recursive bool
 	count     uint8
@@ -174,6 +183,16 @@ func newWatched(cph syscall.Handle, filter uint32, recursive bool,
 	wd = &watched{
 		filter:    filter,
 		recursive: recursive,
+	}
+	// ReadDirectoryChangesW needs a directory handle. For an individual
+	// file, watch its parent and filter notifications by name.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		wd.file = filepath.Base(path)
+		path = filepath.Dir(path)
 	}
 	if wd.pathw, err = syscall.UTF16FromString(path); err != nil {
 		return
@@ -255,8 +274,8 @@ func (wd *watched) closeHandle() (err error) {
 }
 
 // watcher implements Watcher interface. It stores a set of watched directories.
-// All operations which remove watched objects from map `m` must be performed in
-// loop goroutine since these structures are used internally by operating system.
+// Keep watches in `m` or `closing` until the loop has processed
+// all outstanding reads. Windows may still be using the buffers.
 type readdcw struct {
 	sync.Mutex
 	m     map[string]*watched
@@ -264,6 +283,8 @@ type readdcw struct {
 	start bool
 	wg    sync.WaitGroup
 	c     chan<- EventInfo
+
+	closing map[*watched]struct{}
 }
 
 // NewWatcher creates new non-recursive watcher backed by ReadDirectoryChangesW.
@@ -345,7 +366,7 @@ func (r *readdcw) loop() {
 	var n, key uint32
 	var overlapped *syscall.Overlapped
 	for {
-		err := syscall.GetQueuedCompletionStatus(r.cph, &n, &key, &overlapped, syscall.INFINITE)
+		syscall.GetQueuedCompletionStatus(r.cph, &n, &key, &overlapped, syscall.INFINITE)
 		if key == stateCPClose {
 			r.Lock()
 			handle := r.cph
@@ -366,9 +387,6 @@ func (r *readdcw) loop() {
 		} else if n != 0 {
 			r.loopevent(n, overEx)
 		}
-		if err = overEx.parent.readDirChanges(); err != nil {
-			// TODO: error handling
-		}
 		r.loopstate(overEx)
 	}
 }
@@ -377,6 +395,11 @@ func (r *readdcw) loop() {
 func (r *readdcw) loopstate(overEx *overlappedEx) {
 	r.Lock()
 	defer r.Unlock()
+	// Keep the handle open between checking it and rearming the read.
+	// Close and rewatch take the same lock when invalidating handles.
+	if err := overEx.parent.readDirChanges(); err != nil {
+		dbgprint("readDirChanges:", err)
+	}
 	filter := overEx.parent.parent.filter
 	if filter&onlyMachineStates == 0 {
 		return
@@ -388,8 +411,13 @@ func (r *readdcw) loopstate(overEx *overlappedEx) {
 			overEx.parent.parent.recreate(r.cph)
 		case stateUnwatch:
 			dbgprint("loopstate unwatch")
-			overEx.parent.parent.closeHandle()
-			delete(r.m, syscall.UTF16ToString(overEx.parent.pathw))
+			wd := overEx.parent.parent
+			if wd.file != "" {
+				delete(r.closing, wd)
+			} else {
+				wd.closeHandle()
+				delete(r.m, syscall.UTF16ToString(wd.pathw))
+			}
 		case stateCPClose:
 		default:
 			panic(`notify: windows loopstate logic error`)
@@ -404,12 +432,19 @@ func (r *readdcw) loopevent(n uint32, overEx *overlappedEx) {
 	for {
 		raw := (*syscall.FileNotifyInformation)(unsafe.Pointer(&overEx.parent.buffer[currOffset]))
 		name := syscall.UTF16ToString((*[syscall.MAX_LONG_PATH]uint16)(unsafe.Pointer(&raw.FileName))[:raw.FileNameLength>>1])
-		events = append(events, &event{
-			pathw:  overEx.parent.pathw,
-			filter: overEx.parent.filter,
-			action: raw.Action,
-			name:   name,
-		})
+		file := overEx.parent.parent.file
+		if file == "" || strings.EqualFold(file, name) {
+			// The watchpoint tree uses the spelling supplied by the caller.
+			if file != "" {
+				name = file
+			}
+			events = append(events, &event{
+				pathw:  overEx.parent.pathw,
+				filter: overEx.parent.filter,
+				action: raw.Action,
+				name:   name,
+			})
+		}
 		if raw.NextEntryOffset == 0 {
 			break
 		}
@@ -529,6 +564,18 @@ func (r *readdcw) unwatch(path string) (err error) {
 
 	wd.filter |= stateUnwatch
 	dbgprint("unwatch: set unwatch state")
+
+	if wd.file != "" {
+		// A file watch may never see another change after Stop. Release
+		// its directory handles now, keeping the completion buffers alive
+		// until loopstate has seen each outstanding read return.
+		if r.closing == nil {
+			r.closing = make(map[*watched]struct{})
+		}
+		r.closing[wd] = struct{}{}
+		delete(r.m, path)
+		return wd.closeHandle()
+	}
 
 	if _, attrErr := syscall.GetFileAttributes(&wd.pathw[0]); attrErr != nil {
 		for _, g := range wd.digrip {
