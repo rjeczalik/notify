@@ -56,3 +56,22 @@ func TestNotifySystemAndGlobalMix(t *testing.T) {
 
 	n.ExpectNotifyEvents(cases, ch)
 }
+
+func TestNotifySingleFile(t *testing.T) {
+	n := NewNotifyTest(t, "testdata/vfs.txt")
+	ch := NewChans(2)
+	const dir = "src/github.com/rjeczalik/fs/"
+	n.Watch(dir+"fs.go", ch[0], All)
+	n.Watch(dir+"README.md", ch[1], Remove)
+	n.Stop(ch[1])
+	n.Watch(dir+"README.md", ch[1], Write)
+
+	n.ExpectNotifyEvents([]NCase{
+		{Event: rwrite(n.W(), dir+"LICENSE", []byte("sibling"))},
+		{Event: rwrite(n.W(), dir+"README.md", []byte("one")), Receiver: Chans{ch[1]}},
+		// Overwriting with the same number of bytes should still report a write.
+		{Event: rwrite(n.W(), dir+"README.md", []byte("two")), Receiver: Chans{ch[1]}},
+		{Event: rwrite(n.W(), dir+"fs.go", []byte("two")), Receiver: Chans{ch[0]}},
+		{Event: rremove(n.W(), dir+"fs.go"), Receiver: Chans{ch[0]}},
+	}, ch)
+}
